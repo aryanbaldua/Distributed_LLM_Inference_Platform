@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from common.schemas import ScalingBounds
+
 
 class MasterSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MASTER_", env_file=".env", extra="ignore")
@@ -48,6 +50,19 @@ class MasterSettings(BaseSettings):
     launch_startup_timeout_s: float = 30.0
     launch_max_per_model: int = 8
     fleet_interval_s: float = 1.0
+
+    # Models whose launched workers the autoscaler manages, as JSON:
+    #   MASTER_AUTOSCALE='{"mock-model": {"min": 1, "max": 5}}'
+    # It sizes each one so that, counting requests both in flight and queued,
+    # workers are busy about target_utilization of the time. It adds workers
+    # once demand has been above that for scale_up_after_s, and removes them
+    # once it has been below for scale_down_after_s. Down is deliberately much
+    # slower: a worker removed too early has to be started again from cold.
+    autoscale: dict[str, ScalingBounds] = {}
+    autoscale_target_utilization: float = 0.7
+    autoscale_up_after_s: float = 3.0
+    autoscale_down_after_s: float = 30.0
+    autoscale_interval_s: float = 1.0
 
 
 class WorkerSettings(BaseSettings):

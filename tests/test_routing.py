@@ -11,6 +11,8 @@ import httpx
 import pytest
 
 from common.schemas import HeartbeatRequest, RegisterRequest
+from common.schemas import ScalingBounds
+from master.autoscaler import Autoscaler
 from master.fleet import Fleet
 from master.main import app as master_app
 from master.queue import RequestQueue
@@ -76,12 +78,27 @@ async def cluster():
     # Never reconciled here, so it never launches anything: it is only for the
     # cluster view to read.
     master_app.state.fleet = Fleet(registry, launcher=None, startup_timeout_s=30.0)
+    master_app.state.autoscaler = autoscaler_for(registry, {})
     master_app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(workers.handle))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=master_app), base_url="http://master"
     ) as client:
         yield registry, workers, client
     await master_app.state.http.aclose()
+
+
+def autoscaler_for(registry, bounds):
+    """Never evaluated here: only for the endpoints and the queue to consult."""
+    return Autoscaler(
+        registry,
+        master_app.state.queue,
+        master_app.state.fleet,
+        bounds,
+        worker_slots=1,
+        target_utilization=1.0,
+        up_after_s=1.0,
+        down_after_s=1.0,
+    )
 
 
 def join(registry, worker_id, address, model="mock-model", max_concurrency=4):
@@ -586,3 +603,43 @@ async def test_draining_the_last_worker_tells_the_queue_rather_than_leaving_it_w
     response = await asyncio.wait_for(waiting, timeout=QUEUE_TIMEOUT_S / 2)
     assert response.status_code == 503
     assert "no healthy worker" in response.json()["detail"]
+
+
+# --- autoscaled models ----------------------------------------------------------
+
+
+async def test_a_request_for_an_autoscaled_model_with_no_workers_waits_for_one(cluster):
+    """Scaling from zero: the request is the demand that starts the first
+    worker, so refusing it would mean nothing ever does."""
+    registry, workers, client = cluster
+    master_app.state.autoscaler = autoscaler_for(registry, {"mock-model": ScalingBounds(max=2)})
+
+    waiting = asyncio.create_task(ask(client))
+    await until(lambda: master_app.state.queue.snapshot() != [])
+    join(registry, "auto-mock-model-1", WORKER_A)
+
+    response = await waiting
+    assert response.status_code == 200
+    assert response.headers["x-worker-id"] == "auto-mock-model-1"
+
+
+async def test_an_autoscaled_model_cannot_be_scaled_by_hand(cluster):
+    """The autoscaler's next tick would undo it within a second."""
+    registry, _, client = cluster
+    master_app.state.autoscaler = autoscaler_for(registry, {"mock-model": ScalingBounds(max=2)})
+
+    response = await client.post("/models/mock-model/scale", json={"workers": 3})
+
+    assert response.status_code == 409
+
+
+async def test_the_cluster_view_says_which_models_are_autoscaled(cluster):
+    registry, _, client = cluster
+    master_app.state.autoscaler = autoscaler_for(
+        registry, {"mock-model": ScalingBounds(min=1, max=3)}
+    )
+
+    fleet = (await client.get("/cluster/workers")).json()["fleet"]
+
+    assert fleet["autoscaled"] == {"mock-model": {"min": 1, "max": 3}}
+    assert fleet["targets"] == {"mock-model": 1}, "started at its floor"
