@@ -22,7 +22,8 @@ if not workers:
     print("  (no workers registered)")
 for w in workers:
     print("  %-12s %-9s gen %-3d %-20s age %5.1fs  active %d" % (
-        w["worker_id"], w["status"], w["generation"], w["address"],
+        w["worker_id"], "DRAINING" if w.get("draining") else w["status"],
+        w["generation"], w["address"],
         body["as_of"] - w["last_heartbeat"], w["active_requests"],
     ))
 for q in body.get("queues", []):

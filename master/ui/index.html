@@ -85,6 +85,7 @@
   tr:last-child td { border-bottom: none; }
   .pill { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 10px; color: #fff; }
   .pill.HEALTHY { background: var(--ok); } .pill.UNHEALTHY { background: var(--bad); }
+  .pill.DRAINING { background: var(--warn); }
   .load { display: inline-flex; align-items: center; gap: 6px; }
   .bar { width: 60px; height: 6px; border-radius: 3px; background: var(--code); overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--accent); }
@@ -337,6 +338,7 @@ function renderWorkers(view) {
     row.appendChild(el("td", null, w.model));
     const status = el("td");
     status.appendChild(el("span", "pill " + w.status, w.status));
+    if (w.draining) status.append(" ", el("span", "pill DRAINING", "DRAINING"));
     row.appendChild(status);
 
     const load = el("td");

@@ -314,3 +314,87 @@ def test_eviction_never_removes_a_worker_that_was_not_marked_dead_first():
 
     assert registry.evict(evict_after_s=1.0, now=10_000.0) == []
     assert len(registry.snapshot()) == 1
+
+
+# --- draining and removal -------------------------------------------------------
+
+
+def test_draining_leaves_requests_in_flight_alone():
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+    registry.reserve(lambda workers: workers[0])
+
+    record = registry.drain("w1")
+
+    assert record.draining is True
+    assert record.active_requests == 1, "drained, not dropped: they still finish"
+
+
+def test_a_healthy_heartbeat_does_not_undo_a_drain():
+    """Health and draining have different owners. A worker that is alive is
+    still one somebody has decided to take out."""
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+    registry.drain("w1")
+
+    registry.heartbeat(HeartbeatRequest(worker_id="w1", active_requests=0), now=101.0)
+
+    (record,) = registry.snapshot()
+    assert record.draining is True
+    assert record.status is WorkerStatus.HEALTHY
+
+
+def test_a_drain_can_be_called_off():
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+    registry.drain("w1")
+
+    assert registry.drain("w1", draining=False).draining is False
+
+
+def test_a_restarted_worker_is_not_still_draining():
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+    registry.drain("w1")
+
+    assert registry.register(registration(), now=200.0).draining is False
+
+
+def test_draining_an_unknown_worker_finds_nothing():
+    assert WorkerRegistry().drain("ghost") is None
+
+
+def test_removing_forgets_a_worker_at_once():
+    """No grace period and no UNHEALTHY first: its end was planned."""
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+
+    removed = registry.remove("w1")
+
+    assert removed.worker_id == "w1"
+    assert registry.snapshot() == []
+    assert registry.remove("w1") is None
+
+
+def test_a_removed_worker_that_is_still_running_is_told_to_register_again():
+    registry = WorkerRegistry()
+    registry.register(registration(), now=100.0)
+    registry.remove("w1")
+
+    assert registry.heartbeat(HeartbeatRequest(worker_id="w1", active_requests=0)) is False
+
+
+def test_every_change_in_capacity_is_announced_for_its_model():
+    """The queue hangs off this, so a change it misses is a waiting request
+    that is not served until it times out."""
+    registry = WorkerRegistry()
+    heard = []
+    registry.on_change = heard.append
+
+    registry.register(registration(), now=100.0)
+    registry.reserve(lambda workers: workers[0])
+    registry.release("w1")
+    registry.drain("w1")
+    registry.remove("w1")
+
+    assert heard == ["mock-model"] * 4

@@ -155,3 +155,19 @@ def test_a_full_but_silent_worker_is_a_missing_worker_too():
     workers = [worker(active_requests=4, last_heartbeat=NOW - 9.0)]
 
     assert why(workers) == NO_WORKER_FOR_MODEL
+
+
+def test_a_draining_worker_is_never_chosen():
+    draining = worker("w1")
+    draining.draining = True
+
+    assert choose([draining, worker("w2", active_requests=3)]).worker_id == "w2"
+
+
+def test_a_model_served_only_by_draining_workers_has_nobody_serving_it():
+    """Not "at capacity": a draining worker will never have room again, so a
+    request queued for it would only be waiting for its own timeout."""
+    draining = worker("w1")
+    draining.draining = True
+
+    assert why([draining]) == NO_WORKER_FOR_MODEL

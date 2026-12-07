@@ -38,11 +38,16 @@ def select(
     number the master collects and ignores, and a burst is dispatched in full
     however small the cluster is - which a mock worker absorbs happily and a
     real engine does not.
+
+    A draining worker counts as not serving the model at all, rather than as a
+    full one: it will never have room again, so a request waiting on it would
+    only be waiting for its own timeout.
     """
     serving = [
         worker
         for worker in workers
         if worker.status is WorkerStatus.HEALTHY
+        and not worker.draining
         and worker.model == model
         and worker.heartbeat_age(now) <= timeout_s
     ]

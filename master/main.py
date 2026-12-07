@@ -117,6 +117,30 @@ async def worker_heartbeat(req: HeartbeatRequest, registry: Registry) -> Heartbe
     return HeartbeatResponse()
 
 
+@app.post("/workers/{worker_id}/drain")
+async def drain_worker(worker_id: str, registry: Registry) -> WorkerRecord:
+    """Stop routing new requests to a worker and let the ones it has finish.
+
+    The way to take a worker out without failing anything: drain it, wait for
+    `active_requests` to reach zero, then stop it. Stopping it first turns
+    every request it holds into a 502.
+    """
+    return _drained(registry, worker_id, draining=True)
+
+
+@app.delete("/workers/{worker_id}/drain")
+async def undrain_worker(worker_id: str, registry: Registry) -> WorkerRecord:
+    """Change of plan: let a draining worker take requests again."""
+    return _drained(registry, worker_id, draining=False)
+
+
+def _drained(registry: WorkerRegistry, worker_id: str, draining: bool) -> WorkerRecord:
+    record = registry.drain(worker_id, draining=draining)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"unknown worker {worker_id!r}")
+    return record
+
+
 @app.get("/cluster/workers")
 async def cluster_workers(registry: Registry, queue: Queue) -> ClusterView:
     """Full registry dump. The operator view, and the evidence for every demo."""

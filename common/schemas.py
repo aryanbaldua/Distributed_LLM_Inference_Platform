@@ -69,6 +69,14 @@ class WorkerRecord(BaseModel):
     status: WorkerStatus = WorkerStatus.HEALTHY
     last_heartbeat: float = Field(default_factory=time)
 
+    # Being emptied on purpose: given no new requests, while the ones it holds
+    # finish. A flag beside status rather than a third status, because the two
+    # answer different questions and have different owners. Status is whether
+    # the worker is alive, which heartbeats and the reaper decide. Draining is
+    # whether anyone still wants it, which an operator or the autoscaler
+    # decides - and a heartbeat saying HEALTHY must not quietly undo that.
+    draining: bool = False
+
     # Requests the master has dispatched here and not yet seen finish. This
     # is the number scheduling reads: it is exact and immediate, where anything
     # a worker reports is already most of a heartbeat interval out of date.

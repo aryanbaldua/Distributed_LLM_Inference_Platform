@@ -209,8 +209,58 @@ class WorkerRegistry:
                 return
             record.active_requests -= 1
             model = record.model
+            drained = record.draining and record.active_requests == 0
 
+        if drained:
+            log.info("worker %s drained", worker_id)
         self._notify(model)
+
+    def drain(self, worker_id: str, draining: bool = True) -> WorkerRecord | None:
+        """Stop giving a worker new requests, or start again.
+
+        Requests it already holds are left alone to finish; `active_requests`
+        reaching zero is how a caller knows it is safe to stop the process.
+        Returns None for an unknown worker.
+
+        Undone by re-registration, like everything else on the record: a
+        process that restarted is not the one somebody decided to drain.
+        """
+        with self._lock:
+            record = self._workers.get(worker_id)
+            if record is None:
+                return None
+            changed = record.draining is not draining
+            record.draining = draining
+            snapshot = record.model_copy()
+
+        if changed and draining:
+            log.info("worker %s draining (%d in flight)", worker_id, snapshot.active_requests)
+            if snapshot.active_requests == 0:
+                log.info("worker %s drained", worker_id)
+        elif changed:
+            log.info("worker %s no longer draining", worker_id)
+        # Either way the model's capacity changed: down, which may leave queued
+        # requests with nobody to wait for, or back up, which may serve them.
+        self._notify(snapshot.model)
+        return snapshot
+
+    def remove(self, worker_id: str) -> WorkerRecord | None:
+        """Forget a worker that was shut down on purpose.
+
+        Unlike eviction, which waits out the grace period of a worker that died,
+        this is for one whose end was planned: there is nothing to wait for and
+        no reason to show it as UNHEALTHY in the meantime. If the process is in
+        fact still running, its next heartbeat gets a 404 and it re-registers,
+        so a mistaken removal corrects itself.
+        """
+        with self._lock:
+            record = self._workers.pop(worker_id, None)
+
+        if record is None:
+            return None
+        log.info("worker %s removed (%d in flight)", worker_id, record.active_requests)
+        self._notify(record.model)
+        return record
 
     def sweep(self, timeout_s: float, now: float | None = None) -> list[Transition]:
         """Mark every worker whose heartbeats have stopped.
