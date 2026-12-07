@@ -11,6 +11,7 @@ import pytest
 from fastapi import HTTPException
 
 from common.schemas import RegisterRequest
+from master.queue import QUEUE_TIMEOUT, Admission
 from master.registry import WorkerRegistry
 from master.scheduler import ALL_WORKERS_AT_CAPACITY, NO_WORKER_FOR_MODEL, select
 from master.trace import RequestTrace
@@ -46,16 +47,37 @@ def registry():
     return registry
 
 
-def serve(registry, log, model="mock-model", raising=None):
+def admit(registry, trace, choose, retry=False, queued=None):
+    """What the queue does for a request, minus the waiting: reserve through
+    `choose`, then report the outcome to the trace the way the handler does.
+
+    `queued` is a (position, waited_s) pair, for a request to look as though
+    it had to wait for the slot it got.
+    """
+    reason = None
+
+    def pick(workers):
+        nonlocal reason
+        chosen, reason = choose(workers)
+        return chosen
+
+    chosen = registry.reserve(pick)
+    position, waited_s = queued or (None, 0.0)
+    trace.record_admission(
+        Admission(chosen, None if chosen else reason, position, waited_s), retry=retry
+    )
+    return chosen
+
+
+def serve(registry, log, model="mock-model", raising=None, queued=None):
     """One request through a trace, shaped the way the handler shapes it."""
     with RequestTrace("req-1", model, registry, log) as trace:
 
         def choose(workers):
-            chosen, reason = select(workers, model, timeout_s=60.0)
-            trace.record_selection(chosen, workers, reason)
-            return chosen
+            trace.record_selection(workers)
+            return select(workers, model, timeout_s=60.0)
 
-        chosen = registry.reserve(choose)
+        chosen = admit(registry, trace, choose, queued=queued)
         if raising is not None:
             raise raising
         return chosen
@@ -203,13 +225,12 @@ def serve_after_one_failure(registry, log, model="mock-model", pause=0.0):
 
         def choose(workers):
             available = [w for w in workers if w.worker_id not in tried]
-            chosen, reason = select(available, model, timeout_s=60.0)
-            trace.record_selection(chosen, workers, None if tried else reason)
-            return chosen
+            trace.record_selection(workers)
+            return select(available, model, timeout_s=60.0)
 
         served = None
         for attempt in (1, 2):
-            chosen = registry.reserve(choose)
+            chosen = admit(registry, trace, choose, retry=bool(tried))
             if chosen is None:
                 break
             tried.add(chosen.worker_id)
@@ -289,3 +310,33 @@ def test_a_failed_attempt_does_not_inflate_the_time_spent_choosing(registry, log
     line = log.lines[0]
     assert line["select_ms"] < 50, "the first selection, not the second"
     assert line["total_ms"] >= 50, "but the whole request did take that long"
+
+
+# --- a request that waited ------------------------------------------------------
+
+
+def test_a_request_that_never_waited_says_nothing_about_the_queue(registry, log):
+    serve(registry, log)
+
+    assert "queue_position" not in log.lines[0]
+    assert "queue_ms" not in log.lines[0]
+
+
+def test_a_request_that_waited_says_where_it_joined_and_for_how_long(registry, log):
+    serve(registry, log, queued=(3, 0.25))
+
+    line = log.lines[0]
+    assert line["queue_position"] == 3
+    assert line["queue_ms"] == 250.0
+    assert line["status"] == 200
+    assert "reason" not in line, "it waited, but it was served"
+
+
+def test_a_request_that_gave_up_waiting_gives_the_queues_reason(registry, log):
+    with RequestTrace("req-1", "mock-model", registry, log) as trace:
+        trace.record_admission(Admission(None, QUEUE_TIMEOUT, position=1, waited_s=0.5))
+
+    line = log.lines[0]
+    assert line["reason"] == QUEUE_TIMEOUT
+    assert line["queue_ms"] == 500.0
+    assert "worker_id" in line and line["worker_id"] is None

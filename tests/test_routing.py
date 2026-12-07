@@ -12,11 +12,16 @@ import pytest
 
 from common.schemas import HeartbeatRequest, RegisterRequest
 from master.main import app as master_app
+from master.queue import RequestQueue
 from master.registry import WorkerRegistry
 from tests.helpers import until
 
 WORKER_A = "127.0.0.1:8001"
 WORKER_B = "127.0.0.1:8002"
+
+# Short, so the tests that wait for a request to give up do not take long.
+QUEUE_TIMEOUT_S = 0.2
+QUEUE_MAX_DEPTH = 4
 
 
 def completion(address):
@@ -66,6 +71,7 @@ async def cluster():
     registry = WorkerRegistry()
     workers = FakeWorkers()
     master_app.state.registry = registry
+    master_app.state.queue = RequestQueue(registry, QUEUE_MAX_DEPTH, QUEUE_TIMEOUT_S)
     master_app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(workers.handle))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=master_app), base_url="http://master"
@@ -294,7 +300,8 @@ async def test_a_refused_request_is_still_given_an_id(cluster):
 
 async def test_a_worker_with_no_free_slot_is_not_dialled(cluster):
     """The cap has to be enforced before the request is sent, not apologised for
-    after: a worker handed more than it advertised is the thing being avoided."""
+    after: a worker handed more than it advertised is the thing being avoided.
+    The request waits instead, and here the slot never frees, so it gives up."""
     registry, workers, client = cluster
     join(registry, "worker-a", WORKER_A, max_concurrency=1)
     registry.reserve(lambda records: records[0])
@@ -302,7 +309,7 @@ async def test_a_worker_with_no_free_slot_is_not_dialled(cluster):
     response = await ask(client)
 
     assert response.status_code == 503
-    assert "at capacity" in response.json()["detail"]
+    assert "stayed at capacity" in response.json()["detail"]
     assert workers.served == []
 
 
@@ -334,9 +341,10 @@ async def test_a_slot_given_back_makes_the_worker_usable_again(cluster):
     assert (await ask(client)).status_code == 200
 
 
-async def test_a_burst_is_capped_rather_than_dispatched_in_full(cluster):
-    """Four at once against a cluster advertising two slots is two served and two
-    refused - not four dispatched and two workers quietly oversubscribed.
+async def test_a_burst_bigger_than_the_cluster_waits_its_turn(cluster):
+    """Four at once against two slots is two served now and two served as soon
+    as those finish - not two refused, and not four dispatched with two workers
+    quietly oversubscribed.
     """
     registry, workers, client = cluster
     workers.delay_s = 0.05
@@ -345,8 +353,69 @@ async def test_a_burst_is_capped_rather_than_dispatched_in_full(cluster):
 
     responses = await asyncio.gather(*(ask(client) for _ in range(4)))
 
-    assert Counter(r.status_code for r in responses) == {200: 2, 503: 2}
+    assert [r.status_code for r in responses] == [200] * 4
     assert workers.most_in_flight <= 2, "no worker may be given more than it advertised"
+    assert active(registry, "worker-a") == active(registry, "worker-b") == 0
+
+
+# --- queueing -------------------------------------------------------------------
+
+
+async def test_a_queued_request_is_served_by_the_slot_that_frees(cluster):
+    registry, workers, client = cluster
+    join(registry, "worker-a", WORKER_A, max_concurrency=1)
+    registry.reserve(lambda records: records[0])
+
+    waiting = asyncio.create_task(ask(client))
+    await until(lambda: master_app.state.queue.snapshot() != [])
+    registry.release("worker-a")
+
+    response = await waiting
+    assert response.status_code == 200
+    assert workers.served == [WORKER_A]
+
+
+async def test_a_full_queue_is_refused_at_once_and_told_when_to_come_back(cluster):
+    registry, workers, client = cluster
+    join(registry, "worker-a", WORKER_A, max_concurrency=1)
+    registry.reserve(lambda records: records[0])
+
+    waiting = [asyncio.create_task(ask(client)) for _ in range(QUEUE_MAX_DEPTH)]
+    await until(lambda: [q.depth for q in master_app.state.queue.snapshot()] == [QUEUE_MAX_DEPTH])
+    refused = await ask(client)
+
+    assert refused.status_code == 503
+    assert "queue is full" in refused.json()["detail"]
+    assert refused.headers["retry-after"] == "1"
+    await asyncio.gather(*waiting)
+
+
+async def test_the_cluster_view_shows_who_is_waiting(cluster):
+    registry, _, client = cluster
+    join(registry, "worker-a", WORKER_A, max_concurrency=1)
+    registry.reserve(lambda records: records[0])
+
+    waiting = asyncio.create_task(ask(client))
+    await until(lambda: master_app.state.queue.snapshot() != [])
+    (queue,) = (await client.get("/cluster/workers")).json()["queues"]
+
+    assert queue["model"] == "mock-model"
+    assert queue["depth"] == 1
+    assert queue["oldest_wait_s"] >= 0
+    registry.release("worker-a")
+    await waiting
+    assert (await client.get("/cluster/workers")).json()["queues"] == []
+
+
+async def test_a_model_nobody_serves_is_still_refused_without_waiting(cluster):
+    """Only a busy cluster is waited on. Queueing for a model with no workers
+    would only deliver the same 503 a timeout later."""
+    _, _, client = cluster
+
+    response = await asyncio.wait_for(ask(client), timeout=QUEUE_TIMEOUT_S / 2)
+
+    assert response.status_code == 503
+    assert "no healthy worker" in response.json()["detail"]
 
 
 # --- retrying elsewhere ---------------------------------------------------------
@@ -434,7 +503,7 @@ async def test_a_worker_that_answers_badly_is_not_retried(cluster):
 
 async def test_a_retry_respects_capacity_like_any_other_dispatch(cluster):
     """The fallback worker is chosen by the scheduler, so a full one is not a
-    fallback at all."""
+    fallback at all. The retry waits for it, and gives up when it stays full."""
     registry, workers, client = cluster
     workers.unreachable = {WORKER_A}
     join(registry, "worker-a", WORKER_A)
@@ -445,3 +514,19 @@ async def test_a_retry_respects_capacity_like_any_other_dispatch(cluster):
 
     assert response.status_code == 502
     assert workers.served == [WORKER_A], "worker-b was full, so there was nowhere to go"
+
+
+async def test_a_retry_waits_for_a_full_worker_rather_than_failing(cluster):
+    registry, workers, client = cluster
+    workers.unreachable = {WORKER_A}
+    join(registry, "worker-a", WORKER_A)
+    join(registry, "worker-b", WORKER_B, max_concurrency=1)
+    busy(registry, "worker-b")
+
+    retrying = asyncio.create_task(ask(client))
+    await until(lambda: master_app.state.queue.snapshot() != [])
+    registry.release("worker-b")
+
+    response = await retrying
+    assert response.status_code == 200
+    assert workers.served == [WORKER_A, WORKER_B]

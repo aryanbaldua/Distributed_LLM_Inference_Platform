@@ -25,6 +25,8 @@ for w in workers:
         w["worker_id"], w["status"], w["generation"], w["address"],
         body["as_of"] - w["last_heartbeat"], w["active_requests"],
     ))
+for q in body.get("queues", []):
+    print("  queued for %s: %d waiting, oldest %.1fs" % (q["model"], q["depth"], q["oldest_wait_s"]))
 '
 }
 

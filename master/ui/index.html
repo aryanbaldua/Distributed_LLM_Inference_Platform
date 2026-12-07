@@ -90,6 +90,8 @@
   .bar > i { display: block; height: 100%; background: var(--accent); }
   .bar.full > i { background: var(--warn); }
   .empty { padding: 14px 12px; color: var(--muted); }
+  #queue-line { padding: 7px 12px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+  #queue-line.busy { color: var(--warn); font-weight: 500; }
 
   /* logs */
   #log-lines { flex: 1; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; padding: 6px 0; }
@@ -139,6 +141,7 @@
   <section id="workers">
     <h2>Workers <span class="muted" id="worker-count"></span></h2>
     <div class="table-wrap" id="worker-table"></div>
+    <div id="queue-line"></div>
   </section>
 
   <section id="logs">
@@ -305,7 +308,18 @@ function updateModels(workers) {
   if (models.includes(chosen)) select.value = chosen;
 }
 
+// Requests waiting because every worker for their model is busy. Shown even
+// when empty, so a line that suddenly appears is noticed.
+function renderQueues(queues) {
+  const line = $("queue-line");
+  line.className = queues.length ? "busy" : "";
+  line.textContent = queues.length
+    ? "Queued: " + queues.map((q) => `${q.model} ${q.depth} waiting, oldest ${q.oldest_wait_s.toFixed(1)}s`).join(" · ")
+    : "Queue empty";
+}
+
 function renderWorkers(view) {
+  renderQueues(view.queues ?? []);
   const workers = view.workers;
   const healthy = workers.filter((w) => w.status === "HEALTHY").length;
   $("worker-count").textContent = workers.length ? `${healthy}/${workers.length} healthy` : "";

@@ -27,6 +27,7 @@ from common.schemas import (
     WorkerRecord,
     WorkerStatus,
 )
+from master.queue import QUEUE_FULL, QUEUE_TIMEOUT, RequestQueue
 from master.reaper import reaper_loop
 from master.registry import WorkerRegistry
 from master.scheduler import ALL_WORKERS_AT_CAPACITY, select
@@ -40,6 +41,9 @@ log = get_logger("master")
 async def lifespan(app: FastAPI):
     # Built per-app rather than at import time so each test gets a clean cluster.
     app.state.registry = WorkerRegistry()
+    app.state.queue = RequestQueue(
+        app.state.registry, settings.queue_max_depth, settings.queue_timeout_s
+    )
     app.state.http = httpx.AsyncClient()
     app.state.reaper = asyncio.create_task(reaper_loop(app.state.registry, settings))
     log.info(
@@ -69,11 +73,16 @@ def get_registry(request: Request) -> WorkerRegistry:
     return request.app.state.registry
 
 
+def get_queue(request: Request) -> RequestQueue:
+    return request.app.state.queue
+
+
 def get_http(request: Request) -> httpx.AsyncClient:
     return request.app.state.http
 
 
 Registry = Annotated[WorkerRegistry, Depends(get_registry)]
+Queue = Annotated[RequestQueue, Depends(get_queue)]
 Http = Annotated[httpx.AsyncClient, Depends(get_http)]
 
 
@@ -109,9 +118,9 @@ async def worker_heartbeat(req: HeartbeatRequest, registry: Registry) -> Heartbe
 
 
 @app.get("/cluster/workers")
-async def cluster_workers(registry: Registry) -> ClusterView:
+async def cluster_workers(registry: Registry, queue: Queue) -> ClusterView:
     """Full registry dump. The operator view, and the evidence for every demo."""
-    return ClusterView(workers=registry.snapshot())
+    return ClusterView(workers=registry.snapshot(), queues=queue.snapshot())
 
 
 # How long the command center waits for one worker's logs. Short, because the
@@ -179,22 +188,68 @@ async def _worker_logs(http: httpx.AsyncClient, worker: WorkerRecord, limit: int
 MAX_ATTEMPTS = 2
 
 
-def _refusal_detail(reason: str | None, model: str) -> str:
-    """Say which of the two refusals this is in the words a client reads."""
+# Sent with a 503 for a full queue. Short, because a full queue is a moment,
+# not a state: the line is draining at the rate requests finish, and a client
+# told to come back in a minute would find it long since empty.
+QUEUE_FULL_RETRY_AFTER_S = 1
+
+# How often a queued request checks whether its client is still there. Only
+# while queued: once forwarded, the worker is generating either way.
+DISCONNECT_POLL_S = 0.5
+
+# Not a status HTTP defines. The one nginx uses for the same situation, so a
+# log reader will likely recognise it, and nobody receives it either way.
+CLIENT_CLOSED_REQUEST = 499
+
+
+class ClientGone(Exception):
+    """The client hung up while its request was still waiting."""
+
+
+def _refusal_detail(reason: str | None, model: str, waited_s: float) -> str:
+    """Say which of the refusals this is in the words a client reads."""
+    if reason == QUEUE_FULL:
+        return f"every worker serving model {model!r} is at capacity and the queue is full"
+    if reason == QUEUE_TIMEOUT:
+        return f"every worker serving model {model!r} stayed at capacity for {waited_s:.1f}s"
     if reason == ALL_WORKERS_AT_CAPACITY:
         return f"every worker serving model {model!r} is at capacity"
     return f"no healthy worker is serving model {model!r}"
+
+
+async def _unless_client_leaves(request: Request, waiting):
+    """Await `waiting`, abandoning it if the client disconnects first.
+
+    Starlette does not cancel a handler when its client goes away, so without
+    this a request whose caller gave up would keep its place in the queue, be
+    handed a slot, and spend real generation on an answer nobody reads.
+    """
+    task = asyncio.ensure_future(waiting)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=DISCONNECT_POLL_S)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                raise ClientGone
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
     registry: Registry,
+    queue: Queue,
     http: Http,
     request: Request,
     response: Response,
 ) -> ChatCompletionResponse:
-    """The one endpoint a client needs. Chooses a worker and forwards to it.
+    """The one endpoint a client needs. Chooses a worker and forwards to it,
+    waiting in the queue for one when every worker for the model is busy.
 
     An id is minted here, or adopted from the caller's header, and every line
     this request writes in either process carries it. Only this endpoint is
@@ -214,23 +269,28 @@ async def chat_completions(
 
         def choose(workers):
             available = [worker for worker in workers if worker.worker_id not in tried]
-            chosen, reason = select(available, req.model, settings.heartbeat_timeout_s)
-            # The reason is kept from the first pass only, because that is the
-            # only pass whose emptiness is a 503. After an attempt there is simply
-            # nothing left to retry on, and the forwarding failure is what the
-            # client hears about.
-            #
             # The counts come from the full cluster rather than `available`: they
             # are there to explain the state of the cluster, not of this retry.
-            trace.record_selection(chosen, workers, None if tried else reason)
-            return chosen
+            trace.record_selection(workers)
+            return select(available, req.model, settings.heartbeat_timeout_s)
 
         unreachable: Exception | None = None
 
         for _ in range(MAX_ATTEMPTS):
-            chosen = registry.reserve(choose)
-            if chosen is None:
+            # A retry goes back in at the front: it already waited its turn.
+            try:
+                admission = await _unless_client_leaves(
+                    request, queue.acquire(req.model, choose, front=bool(tried))
+                )
+            except ClientGone:
+                log.info("client left while its request was queued")
+                raise HTTPException(
+                    status_code=CLIENT_CLOSED_REQUEST, detail="client closed the request"
+                ) from None
+            trace.record_admission(admission, retry=bool(tried))
+            if admission.worker is None:
                 break
+            chosen = admission.worker
             tried.add(chosen.worker_id)
 
             try:
@@ -281,7 +341,15 @@ async def chat_completions(
         # Nothing was ever dispatched, so this is the cluster's own answer.
         # The same reason the log line carries, so a client chasing a 503 is
         # told what the operator can already see rather than a generic one.
-        raise HTTPException(status_code=503, detail=_refusal_detail(trace.reason, req.model))
+        raise HTTPException(
+            status_code=503,
+            detail=_refusal_detail(trace.reason, req.model, trace.queue_s),
+            headers=(
+                {"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)}
+                if trace.reason == QUEUE_FULL
+                else None
+            ),
+        )
 
 
 def main() -> None:
