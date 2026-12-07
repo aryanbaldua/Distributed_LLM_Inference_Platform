@@ -530,3 +530,55 @@ async def test_a_retry_waits_for_a_full_worker_rather_than_failing(cluster):
     response = await retrying
     assert response.status_code == 200
     assert workers.served == [WORKER_A, WORKER_B]
+
+
+# --- draining -------------------------------------------------------------------
+
+
+async def test_a_drained_worker_finishes_what_it_has_and_gets_nothing_new(cluster):
+    registry, workers, client = cluster
+    workers.delay_s = 0.1
+    join(registry, "worker-a", WORKER_A)
+    join(registry, "worker-b", WORKER_B)
+    busy(registry, "worker-b")
+
+    in_flight = asyncio.create_task(ask(client))
+    await until(lambda: active(registry, "worker-a") == 1)
+    assert (await client.post("/workers/worker-a/drain")).json()["draining"] is True
+    registry.release("worker-b")
+
+    after = await asyncio.gather(*(ask(client) for _ in range(3)))
+
+    assert (await in_flight).headers["x-worker-id"] == "worker-a"
+    assert {r.headers["x-worker-id"] for r in after} == {"worker-b"}
+    assert active(registry, "worker-a") == 0
+
+
+async def test_draining_can_be_called_off(cluster):
+    registry, _, client = cluster
+    join(registry, "worker-a", WORKER_A)
+    await client.post("/workers/worker-a/drain")
+
+    assert (await ask(client)).status_code == 503
+    assert (await client.delete("/workers/worker-a/drain")).json()["draining"] is False
+    assert (await ask(client)).status_code == 200
+
+
+async def test_draining_a_worker_nobody_has_heard_of_is_a_404(cluster):
+    _, _, client = cluster
+
+    assert (await client.post("/workers/ghost/drain")).status_code == 404
+
+
+async def test_draining_the_last_worker_tells_the_queue_rather_than_leaving_it_waiting(cluster):
+    registry, _, client = cluster
+    join(registry, "worker-a", WORKER_A, max_concurrency=1)
+    busy(registry, "worker-a")
+
+    waiting = asyncio.create_task(ask(client))
+    await until(lambda: master_app.state.queue.snapshot() != [])
+    await client.post("/workers/worker-a/drain")
+
+    response = await asyncio.wait_for(waiting, timeout=QUEUE_TIMEOUT_S / 2)
+    assert response.status_code == 503
+    assert "no healthy worker" in response.json()["detail"]
