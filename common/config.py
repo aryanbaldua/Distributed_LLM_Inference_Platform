@@ -37,6 +37,18 @@ class MasterSettings(BaseSettings):
     queue_max_depth: int = 32
     queue_timeout_s: float = 30.0
 
+    # Workers the master starts itself, as child processes on this machine.
+    # They take ports from the range below and run the given backend; with
+    # "ollama", the models they are asked for must already be pulled. A worker
+    # that has not registered within the startup timeout is taken to have
+    # failed and is stopped.
+    launch_backend: Literal["mock", "ollama"] = "mock"
+    launch_port_first: int = 8200
+    launch_port_last: int = 8299
+    launch_startup_timeout_s: float = 30.0
+    launch_max_per_model: int = 8
+    fleet_interval_s: float = 1.0
+
 
 class WorkerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="WORKER_", env_file=".env", extra="ignore")

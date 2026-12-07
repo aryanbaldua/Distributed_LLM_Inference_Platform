@@ -116,6 +116,26 @@ class QueueView(BaseModel):
     oldest_wait_s: float
 
 
+class ManagedWorkerView(BaseModel):
+    """A worker the master launched itself, and where it is in its life."""
+
+    worker_id: str
+    model: str
+    state: Literal["STARTING", "RUNNING", "DRAINING"]
+    since: float
+
+
+class FleetView(BaseModel):
+    """How many workers the master is keeping up for each model, and which."""
+
+    targets: dict[str, int] = {}
+    workers: list[ManagedWorkerView] = []
+
+
+class ScaleRequest(BaseModel):
+    workers: int = Field(ge=0, description="how many launched workers to keep for the model")
+
+
 class ClusterView(BaseModel):
     """Response for GET /cluster/workers - the operator/debug view."""
 
@@ -130,6 +150,7 @@ class ClusterView(BaseModel):
     workers: list[WorkerRecord]
     # Only models with someone waiting. An empty list is a cluster keeping up.
     queues: list[QueueView] = []
+    fleet: FleetView = Field(default_factory=FleetView)
 
 
 # --- Client -> Master: inference (design 5) ----------------------------------

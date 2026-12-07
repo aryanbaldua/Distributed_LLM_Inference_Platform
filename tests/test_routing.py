@@ -11,6 +11,7 @@ import httpx
 import pytest
 
 from common.schemas import HeartbeatRequest, RegisterRequest
+from master.fleet import Fleet
 from master.main import app as master_app
 from master.queue import RequestQueue
 from master.registry import WorkerRegistry
@@ -72,6 +73,9 @@ async def cluster():
     workers = FakeWorkers()
     master_app.state.registry = registry
     master_app.state.queue = RequestQueue(registry, QUEUE_MAX_DEPTH, QUEUE_TIMEOUT_S)
+    # Never reconciled here, so it never launches anything: it is only for the
+    # cluster view to read.
+    master_app.state.fleet = Fleet(registry, launcher=None, startup_timeout_s=30.0)
     master_app.state.http = httpx.AsyncClient(transport=httpx.MockTransport(workers.handle))
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=master_app), base_url="http://master"

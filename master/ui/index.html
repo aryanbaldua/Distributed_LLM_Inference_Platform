@@ -93,6 +93,8 @@
   .empty { padding: 14px 12px; color: var(--muted); }
   #queue-line { padding: 7px 12px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
   #queue-line.busy { color: var(--warn); font-weight: 500; }
+  #fleet-line { padding: 0 12px 7px; font-size: 13px; color: var(--muted); }
+  #fleet-line:empty { display: none; }
 
   /* logs */
   #log-lines { flex: 1; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; padding: 6px 0; }
@@ -143,6 +145,7 @@
     <h2>Workers <span class="muted" id="worker-count"></span></h2>
     <div class="table-wrap" id="worker-table"></div>
     <div id="queue-line"></div>
+    <div id="fleet-line"></div>
   </section>
 
   <section id="logs">
@@ -319,8 +322,23 @@ function renderQueues(queues) {
     : "Queue empty";
 }
 
+// Workers the master launched itself, against how many it is keeping up.
+// Ones still starting are only here: they have not registered, so they are
+// not in the table yet.
+function renderFleet(fleet) {
+  const parts = Object.entries(fleet.targets).map(([model, target]) => {
+    const mine = fleet.workers.filter((w) => w.model === model);
+    const count = (state) => mine.filter((w) => w.state === state).length;
+    const extra = [["STARTING", "starting"], ["DRAINING", "draining"]]
+      .filter(([state]) => count(state)).map(([state, word]) => `${count(state)} ${word}`);
+    return `${model} ${count("RUNNING")}/${target} running` + (extra.length ? ` (${extra.join(", ")})` : "");
+  });
+  $("fleet-line").textContent = parts.length ? "Launched by master: " + parts.join(" · ") : "";
+}
+
 function renderWorkers(view) {
   renderQueues(view.queues ?? []);
+  renderFleet(view.fleet ?? { targets: {}, workers: [] });
   const workers = view.workers;
   const healthy = workers.filter((w) => w.status === "HEALTHY").length;
   $("worker-count").textContent = workers.length ? `${healthy}/${workers.length} healthy` : "";
