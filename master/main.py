@@ -13,7 +13,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
-from common.config import MasterSettings
+from common.config import MasterSettings, WorkerSettings
 from common.context import REQUEST_ID_HEADER, RequestIdHeaderMiddleware, set_request_id
 from common.logging import get_logger, log_buffer
 from common.schemas import (
@@ -29,6 +29,7 @@ from common.schemas import (
     WorkerRecord,
     WorkerStatus,
 )
+from master.autoscaler import Autoscaler, autoscaler_loop
 from master.fleet import Fleet, fleet_loop
 from master.launcher import LocalProcessLauncher
 from master.queue import QUEUE_FULL, QUEUE_TIMEOUT, RequestQueue
@@ -57,8 +58,23 @@ async def lifespan(app: FastAPI):
         ),
         settings.launch_startup_timeout_s,
     )
+    app.state.autoscaler = Autoscaler(
+        app.state.registry,
+        app.state.queue,
+        app.state.fleet,
+        settings.autoscale,
+        # Launched workers inherit the master's environment, so this reads
+        # exactly the setting each of them will start with.
+        worker_slots=WorkerSettings().max_concurrency,
+        target_utilization=settings.autoscale_target_utilization,
+        up_after_s=settings.autoscale_up_after_s,
+        down_after_s=settings.autoscale_down_after_s,
+    )
     app.state.http = httpx.AsyncClient()
     app.state.reaper = asyncio.create_task(reaper_loop(app.state.registry, settings))
+    app.state.autoscaler_loop = asyncio.create_task(
+        autoscaler_loop(app.state.autoscaler, settings.autoscale_interval_s)
+    )
     app.state.fleet_loop = asyncio.create_task(
         fleet_loop(app.state.fleet, settings.fleet_interval_s)
     )
@@ -74,7 +90,7 @@ async def lifespan(app: FastAPI):
 
     # Awaited after cancelling, not just cancelled: without this the loop is
     # still pending when the event loop closes, and shutdown races it.
-    for task in (app.state.reaper, app.state.fleet_loop):
+    for task in (app.state.reaper, app.state.autoscaler_loop, app.state.fleet_loop):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -99,6 +115,10 @@ def get_fleet(request: Request) -> Fleet:
     return request.app.state.fleet
 
 
+def get_autoscaler(request: Request) -> Autoscaler:
+    return request.app.state.autoscaler
+
+
 def get_http(request: Request) -> httpx.AsyncClient:
     return request.app.state.http
 
@@ -106,6 +126,7 @@ def get_http(request: Request) -> httpx.AsyncClient:
 Registry = Annotated[WorkerRegistry, Depends(get_registry)]
 Queue = Annotated[RequestQueue, Depends(get_queue)]
 FleetDep = Annotated[Fleet, Depends(get_fleet)]
+AutoscalerDep = Annotated[Autoscaler, Depends(get_autoscaler)]
 Http = Annotated[httpx.AsyncClient, Depends(get_http)]
 
 
@@ -165,15 +186,19 @@ def _drained(registry: WorkerRegistry, worker_id: str, draining: bool) -> Worker
 
 
 @app.get("/cluster/workers")
-async def cluster_workers(registry: Registry, queue: Queue, fleet: FleetDep) -> ClusterView:
+async def cluster_workers(
+    registry: Registry, queue: Queue, fleet: FleetDep, autoscaler: AutoscalerDep
+) -> ClusterView:
     """Full registry dump. The operator view, and the evidence for every demo."""
-    return ClusterView(
-        workers=registry.snapshot(), queues=queue.snapshot(), fleet=fleet.snapshot()
-    )
+    view = fleet.snapshot()
+    view.autoscaled = autoscaler.bounds
+    return ClusterView(workers=registry.snapshot(), queues=queue.snapshot(), fleet=view)
 
 
 @app.post("/models/{model:path}/scale")
-async def scale_model(model: str, req: ScaleRequest, fleet: FleetDep) -> FleetView:
+async def scale_model(
+    model: str, req: ScaleRequest, fleet: FleetDep, autoscaler: AutoscalerDep
+) -> FleetView:
     """Keep this many master-launched workers running for a model.
 
     Takes effect on the fleet's next tick rather than before this returns:
@@ -181,6 +206,12 @@ async def scale_model(model: str, req: ScaleRequest, fleet: FleetDep) -> FleetVi
     so the answer is the target, not the result. Watch /cluster/workers for
     that. Workers started by hand are on top of this number and never touched.
     """
+    if autoscaler.manages(model):
+        # Its next tick would put the number back, so accepting this would
+        # only be a promise that lasts a second.
+        raise HTTPException(
+            status_code=409, detail=f"model {model!r} is autoscaled; change its bounds instead"
+        )
     if req.workers > settings.launch_max_per_model:
         raise HTTPException(
             status_code=400,

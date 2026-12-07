@@ -79,6 +79,13 @@ class RequestQueue:
         self._waiting: dict[str, deque[_Waiter]] = {}
         registry.on_change = self.drain
 
+        # Whether a model with no workers right now is expected to get some.
+        # The autoscaler answers yes for the models it manages, so a request
+        # for one that has been scaled to zero waits for a worker to start
+        # rather than being refused; for every other model, nobody serving it
+        # stays an immediate 503.
+        self.expects_workers: Callable[[str], bool] = lambda model: False
+
     async def acquire(self, model: str, choose: Choose, front: bool = False) -> Admission:
         """A reserved worker for this request, waiting for one if need be.
 
@@ -89,7 +96,8 @@ class RequestQueue:
 
         Only a cluster that is *full* is waited on. A model nobody serves is
         refused at once, as before: waiting would only delay the same answer by
-        the length of the timeout.
+        the length of the timeout. The exception is a model that is expected to
+        get workers, which is waited on exactly like a full one.
 
         `front` is for a retry. Its first attempt already waited its turn, so it
         goes back in ahead of everyone, and is let in even past the depth limit
@@ -98,7 +106,7 @@ class RequestQueue:
         worker, reason = self._try(choose)
         if worker is not None:
             return Admission(worker)
-        if reason != ALL_WORKERS_AT_CAPACITY:
+        if not self._worth_waiting(model, reason):
             return Admission(None, reason)
 
         waiting = self._waiting.setdefault(model, deque())
@@ -138,7 +146,8 @@ class RequestQueue:
         A waiter whose model has lost its last worker is told so rather than
         left to time out: that is the same answer a new request would get at
         the door, and there is no point making the ones already inside wait
-        longer for it.
+        longer for it. Unless the model is expected to get workers back, in
+        which case it waits on, like a new request would.
         """
         waiting = self._waiting.get(model)
         if not waiting:
@@ -150,12 +159,20 @@ class RequestQueue:
                 waiting.remove(waiter)
                 continue
             worker, reason = self._try(waiter.choose)
-            if worker is not None or reason == NO_WORKER_FOR_MODEL:
+            if worker is not None or not self._worth_waiting(model, reason):
                 waiting.remove(waiter)
                 waiter.future.set_result((worker, reason))
 
         if not waiting:
             del self._waiting[model]
+
+    def depth(self, model: str) -> int:
+        return len(self._waiting.get(model, ()))
+
+    def _worth_waiting(self, model: str, reason: str | None) -> bool:
+        return reason == ALL_WORKERS_AT_CAPACITY or (
+            reason == NO_WORKER_FOR_MODEL and self.expects_workers(model)
+        )
 
     def snapshot(self) -> list[QueueView]:
         """How deep each model's line is and how long its head has waited.

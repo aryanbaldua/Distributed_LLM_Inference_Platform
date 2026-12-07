@@ -11,7 +11,7 @@ from enum import Enum
 from time import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class WorkerStatus(str, Enum):
@@ -125,11 +125,26 @@ class ManagedWorkerView(BaseModel):
     since: float
 
 
+class ScalingBounds(BaseModel):
+    """The range the autoscaler keeps a model's launched workers within."""
+
+    min: int = Field(default=0, ge=0)
+    max: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "ScalingBounds":
+        if self.min > self.max:
+            raise ValueError(f"min ({self.min}) is above max ({self.max})")
+        return self
+
+
 class FleetView(BaseModel):
     """How many workers the master is keeping up for each model, and which."""
 
     targets: dict[str, int] = {}
     workers: list[ManagedWorkerView] = []
+    # Models whose target the autoscaler sets, rather than a person.
+    autoscaled: dict[str, ScalingBounds] = {}
 
 
 class ScaleRequest(BaseModel):
