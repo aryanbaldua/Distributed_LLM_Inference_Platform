@@ -18,6 +18,7 @@ from time import perf_counter
 from fastapi import HTTPException
 
 from common.schemas import WorkerRecord
+from master.queue import Admission
 from master.registry import WorkerRegistry
 
 
@@ -50,6 +51,13 @@ class RequestTrace:
         # into the reason nothing was eligible.
         self.cluster_active: dict[str, int] = {}
 
+        # Where this request joined the line for its model, and how long it
+        # spent in it, across every attempt. Both stay None and zero for a
+        # request that found a free slot straight away, which is most of them
+        # on a cluster that is keeping up.
+        self.queue_position: int | None = None
+        self.queue_s = 0.0
+
         # Whose slot is reserved right now, which is not the same question as
         # which worker the line names: a retried attempt has given its slot back
         # but is still part of the story.
@@ -58,44 +66,58 @@ class RequestTrace:
         self._registry = registry
         self._log = log
         self._started = perf_counter()
-        # Two marks rather than one: the first is when scheduling finished, which
-        # a retry must not appear to have taken longer; the latest is what the
-        # forward in progress is measured from.
+        # Two marks rather than one: the first is when scheduling first looked,
+        # which neither waiting in the queue nor a retry may appear to lengthen;
+        # the latest is when a worker was handed over, which the forward in
+        # progress is measured from.
         self._first_selected_at: float | None = None
         self._selected_at: float | None = None
 
-    def record_selection(
-        self,
-        chosen: WorkerRecord | None,
-        candidates: list[WorkerRecord],
-        reason: str | None = None,
-    ) -> None:
-        """Note what the scheduler decided and what it was looking at.
+    def record_selection(self, candidates: list[WorkerRecord]) -> None:
+        """Note what the scheduler was looking at when it chose.
 
         Called from inside `registry.reserve`, so it runs under the registry
         lock: it only reads the records it is handed, and the counts it copies
         are from before the chosen worker is incremented, which is what makes
         them the counts the decision was actually made on.
 
-        `reason` belongs with nothing chosen, and is the caller's to supply: it
-        comes from the scheduler, which owns the rule that produced the refusal.
-        """
-        self._selected_at = perf_counter()
-        if self._first_selected_at is None:
-            self._first_selected_at = self._selected_at
+        A queued request is looked at again every time a slot frees, so this
+        can run many times for one request. Each look overwrites the last,
+        as does a retry's: the line answers where the request ended up, and
+        `attempts` and the queue fields say how hard that was.
 
-        # A retry overwrites these rather than appending to them: the line
-        # answers where the request ended up, and `attempts` says how hard that
-        # was. Keeping every candidate set it ever looked at would be a history
-        # nobody reads.
+        What was chosen is not recorded here. A worker reserved under this
+        lock can still be handed back by the queue before the request ever
+        collects it, so the request only holds a worker once `record_admission`
+        says so.
+        """
+        if self._first_selected_at is None:
+            self._first_selected_at = perf_counter()
         self.cluster_active = {worker.worker_id: worker.active_requests for worker in candidates}
-        if chosen is None:
-            self.reason = reason
-        else:
-            self.attempts += 1
-            self.worker_id = chosen.worker_id
-            self.worker_generation = chosen.generation
-            self._holding = chosen.worker_id
+
+    def record_admission(self, admission: Admission, retry: bool = False) -> None:
+        """Note what the queue handed this request: a worker, or why not.
+
+        The reason is kept from the first attempt only, because that is the
+        only one whose refusal is a 503. After an attempt there is simply
+        nothing left to retry on, and the forwarding failure is what the client
+        hears about.
+        """
+        if admission.position is not None:
+            if self.queue_position is None:
+                self.queue_position = admission.position
+            self.queue_s += admission.waited_s
+
+        if admission.worker is None:
+            if not retry:
+                self.reason = admission.reason
+            return
+
+        self._selected_at = perf_counter()
+        self.attempts += 1
+        self.worker_id = admission.worker.worker_id
+        self.worker_generation = admission.worker.generation
+        self._holding = admission.worker.worker_id
 
     def attempt_failed(self) -> None:
         """Hand back the slot of an attempt that is about to be retried elsewhere.
@@ -120,6 +142,9 @@ class RequestTrace:
             fields["reason"] = self.reason
         if self._first_selected_at is not None:
             fields["select_ms"] = _ms(self._first_selected_at - self._started)
+        if self.queue_position is not None:
+            fields["queue_position"] = self.queue_position
+            fields["queue_ms"] = _ms(self.queue_s)
         if self.worker_id is not None:
             fields["worker_generation"] = self.worker_generation
             # Only meaningful once there was somewhere to forward to; on a 503

@@ -25,7 +25,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from common.logging import get_logger
-from common.schemas import WorkerRecord
+from common.schemas import QueueView, WorkerRecord
 from master.registry import WorkerRegistry
 from master.scheduler import ALL_WORKERS_AT_CAPACITY, NO_WORKER_FOR_MODEL
 
@@ -156,6 +156,23 @@ class RequestQueue:
 
         if not waiting:
             del self._waiting[model]
+
+    def snapshot(self) -> list[QueueView]:
+        """How deep each model's line is and how long its head has waited.
+
+        The oldest wait rather than an average: it is the number that reaches
+        the timeout first, and the one that says the cluster is falling behind.
+        """
+        now = asyncio.get_running_loop().time()
+        return [
+            QueueView(
+                model=model,
+                depth=len(waiting),
+                oldest_wait_s=round(now - min(w.enqueued_at for w in waiting), 3),
+            )
+            for model, waiting in sorted(self._waiting.items())
+            if waiting
+        ]
 
     def _try(self, choose: Choose) -> tuple[WorkerRecord | None, str | None]:
         """One attempt to reserve: the worker, or the reason there was none."""

@@ -100,6 +100,14 @@ class WorkerRecord(BaseModel):
         return (time() if now is None else now) - self.last_heartbeat
 
 
+class QueueView(BaseModel):
+    """Requests waiting for one model's workers to free up."""
+
+    model: str
+    depth: int
+    oldest_wait_s: float
+
+
 class ClusterView(BaseModel):
     """Response for GET /cluster/workers - the operator/debug view."""
 
@@ -112,6 +120,8 @@ class ClusterView(BaseModel):
         ),
     )
     workers: list[WorkerRecord]
+    # Only models with someone waiting. An empty list is a cluster keeping up.
+    queues: list[QueueView] = []
 
 
 # --- Client -> Master: inference (design 5) ----------------------------------

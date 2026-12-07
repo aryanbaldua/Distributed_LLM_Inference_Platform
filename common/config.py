@@ -30,6 +30,13 @@ class MasterSettings(BaseSettings):
     # so this is generous where those are tight.
     forward_timeout_s: float = 60.0
 
+    # How many requests may wait for a model whose workers are all busy, and
+    # for how long. Past the depth a request is turned away at once; past the
+    # timeout a waiting one gives up. Both are 503s, as a full cluster was
+    # before there was anywhere to wait.
+    queue_max_depth: int = 32
+    queue_timeout_s: float = 30.0
+
 
 class WorkerSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="WORKER_", env_file=".env", extra="ignore")
