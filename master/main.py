@@ -13,20 +13,26 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, RedirectResponse
 
-from common.config import MasterSettings
+from common.config import MasterSettings, WorkerSettings
 from common.context import REQUEST_ID_HEADER, RequestIdHeaderMiddleware, set_request_id
 from common.logging import get_logger, log_buffer
 from common.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ClusterView,
+    FleetView,
     HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
     RegisterResponse,
+    ScaleRequest,
     WorkerRecord,
     WorkerStatus,
 )
+from master.autoscaler import Autoscaler, autoscaler_loop
+from master.fleet import Fleet, fleet_loop
+from master.launcher import LocalProcessLauncher
+from master.queue import QUEUE_FULL, QUEUE_TIMEOUT, RequestQueue
 from master.reaper import reaper_loop
 from master.registry import WorkerRegistry
 from master.scheduler import ALL_WORKERS_AT_CAPACITY, select
@@ -40,8 +46,38 @@ log = get_logger("master")
 async def lifespan(app: FastAPI):
     # Built per-app rather than at import time so each test gets a clean cluster.
     app.state.registry = WorkerRegistry()
+    app.state.queue = RequestQueue(
+        app.state.registry, settings.queue_max_depth, settings.queue_timeout_s
+    )
+    app.state.fleet = Fleet(
+        app.state.registry,
+        LocalProcessLauncher(
+            master_url=f"http://127.0.0.1:{settings.port}",
+            ports=range(settings.launch_port_first, settings.launch_port_last + 1),
+            backend=settings.launch_backend,
+        ),
+        settings.launch_startup_timeout_s,
+    )
+    app.state.autoscaler = Autoscaler(
+        app.state.registry,
+        app.state.queue,
+        app.state.fleet,
+        settings.autoscale,
+        # Launched workers inherit the master's environment, so this reads
+        # exactly the setting each of them will start with.
+        worker_slots=WorkerSettings().max_concurrency,
+        target_utilization=settings.autoscale_target_utilization,
+        up_after_s=settings.autoscale_up_after_s,
+        down_after_s=settings.autoscale_down_after_s,
+    )
     app.state.http = httpx.AsyncClient()
     app.state.reaper = asyncio.create_task(reaper_loop(app.state.registry, settings))
+    app.state.autoscaler_loop = asyncio.create_task(
+        autoscaler_loop(app.state.autoscaler, settings.autoscale_interval_s)
+    )
+    app.state.fleet_loop = asyncio.create_task(
+        fleet_loop(app.state.fleet, settings.fleet_interval_s)
+    )
     log.info(
         "master up on %s:%d (heartbeat %.1fs, timeout %.1fs)",
         settings.host,
@@ -54,9 +90,11 @@ async def lifespan(app: FastAPI):
 
     # Awaited after cancelling, not just cancelled: without this the loop is
     # still pending when the event loop closes, and shutdown races it.
-    app.state.reaper.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.reaper
+    for task in (app.state.reaper, app.state.autoscaler_loop, app.state.fleet_loop):
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    await app.state.fleet.shutdown()
     await app.state.http.aclose()
     log.info("master shutting down")
 
@@ -69,11 +107,26 @@ def get_registry(request: Request) -> WorkerRegistry:
     return request.app.state.registry
 
 
+def get_queue(request: Request) -> RequestQueue:
+    return request.app.state.queue
+
+
+def get_fleet(request: Request) -> Fleet:
+    return request.app.state.fleet
+
+
+def get_autoscaler(request: Request) -> Autoscaler:
+    return request.app.state.autoscaler
+
+
 def get_http(request: Request) -> httpx.AsyncClient:
     return request.app.state.http
 
 
 Registry = Annotated[WorkerRegistry, Depends(get_registry)]
+Queue = Annotated[RequestQueue, Depends(get_queue)]
+FleetDep = Annotated[Fleet, Depends(get_fleet)]
+AutoscalerDep = Annotated[Autoscaler, Depends(get_autoscaler)]
 Http = Annotated[httpx.AsyncClient, Depends(get_http)]
 
 
@@ -108,10 +161,64 @@ async def worker_heartbeat(req: HeartbeatRequest, registry: Registry) -> Heartbe
     return HeartbeatResponse()
 
 
+@app.post("/workers/{worker_id}/drain")
+async def drain_worker(worker_id: str, registry: Registry) -> WorkerRecord:
+    """Stop routing new requests to a worker and let the ones it has finish.
+
+    The way to take a worker out without failing anything: drain it, wait for
+    `active_requests` to reach zero, then stop it. Stopping it first turns
+    every request it holds into a 502.
+    """
+    return _drained(registry, worker_id, draining=True)
+
+
+@app.delete("/workers/{worker_id}/drain")
+async def undrain_worker(worker_id: str, registry: Registry) -> WorkerRecord:
+    """Change of plan: let a draining worker take requests again."""
+    return _drained(registry, worker_id, draining=False)
+
+
+def _drained(registry: WorkerRegistry, worker_id: str, draining: bool) -> WorkerRecord:
+    record = registry.drain(worker_id, draining=draining)
+    if record is None:
+        raise HTTPException(status_code=404, detail=f"unknown worker {worker_id!r}")
+    return record
+
+
 @app.get("/cluster/workers")
-async def cluster_workers(registry: Registry) -> ClusterView:
+async def cluster_workers(
+    registry: Registry, queue: Queue, fleet: FleetDep, autoscaler: AutoscalerDep
+) -> ClusterView:
     """Full registry dump. The operator view, and the evidence for every demo."""
-    return ClusterView(workers=registry.snapshot())
+    view = fleet.snapshot()
+    view.autoscaled = autoscaler.bounds
+    return ClusterView(workers=registry.snapshot(), queues=queue.snapshot(), fleet=view)
+
+
+@app.post("/models/{model:path}/scale")
+async def scale_model(
+    model: str, req: ScaleRequest, fleet: FleetDep, autoscaler: AutoscalerDep
+) -> FleetView:
+    """Keep this many master-launched workers running for a model.
+
+    Takes effect on the fleet's next tick rather than before this returns:
+    starting a worker takes seconds, and stopping one waits for it to drain,
+    so the answer is the target, not the result. Watch /cluster/workers for
+    that. Workers started by hand are on top of this number and never touched.
+    """
+    if autoscaler.manages(model):
+        # Its next tick would put the number back, so accepting this would
+        # only be a promise that lasts a second.
+        raise HTTPException(
+            status_code=409, detail=f"model {model!r} is autoscaled; change its bounds instead"
+        )
+    if req.workers > settings.launch_max_per_model:
+        raise HTTPException(
+            status_code=400,
+            detail=f"at most {settings.launch_max_per_model} launched workers per model",
+        )
+    fleet.set_target(model, req.workers)
+    return fleet.snapshot()
 
 
 # How long the command center waits for one worker's logs. Short, because the
@@ -179,22 +286,68 @@ async def _worker_logs(http: httpx.AsyncClient, worker: WorkerRecord, limit: int
 MAX_ATTEMPTS = 2
 
 
-def _refusal_detail(reason: str | None, model: str) -> str:
-    """Say which of the two refusals this is in the words a client reads."""
+# Sent with a 503 for a full queue. Short, because a full queue is a moment,
+# not a state: the line is draining at the rate requests finish, and a client
+# told to come back in a minute would find it long since empty.
+QUEUE_FULL_RETRY_AFTER_S = 1
+
+# How often a queued request checks whether its client is still there. Only
+# while queued: once forwarded, the worker is generating either way.
+DISCONNECT_POLL_S = 0.5
+
+# Not a status HTTP defines. The one nginx uses for the same situation, so a
+# log reader will likely recognise it, and nobody receives it either way.
+CLIENT_CLOSED_REQUEST = 499
+
+
+class ClientGone(Exception):
+    """The client hung up while its request was still waiting."""
+
+
+def _refusal_detail(reason: str | None, model: str, waited_s: float) -> str:
+    """Say which of the refusals this is in the words a client reads."""
+    if reason == QUEUE_FULL:
+        return f"every worker serving model {model!r} is at capacity and the queue is full"
+    if reason == QUEUE_TIMEOUT:
+        return f"every worker serving model {model!r} stayed at capacity for {waited_s:.1f}s"
     if reason == ALL_WORKERS_AT_CAPACITY:
         return f"every worker serving model {model!r} is at capacity"
     return f"no healthy worker is serving model {model!r}"
+
+
+async def _unless_client_leaves(request: Request, waiting):
+    """Await `waiting`, abandoning it if the client disconnects first.
+
+    Starlette does not cancel a handler when its client goes away, so without
+    this a request whose caller gave up would keep its place in the queue, be
+    handed a slot, and spend real generation on an answer nobody reads.
+    """
+    task = asyncio.ensure_future(waiting)
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=DISCONNECT_POLL_S)
+            if done:
+                return task.result()
+            if await request.is_disconnected():
+                raise ClientGone
+    finally:
+        if not task.done():
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
 
 
 @app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
     registry: Registry,
+    queue: Queue,
     http: Http,
     request: Request,
     response: Response,
 ) -> ChatCompletionResponse:
-    """The one endpoint a client needs. Chooses a worker and forwards to it.
+    """The one endpoint a client needs. Chooses a worker and forwards to it,
+    waiting in the queue for one when every worker for the model is busy.
 
     An id is minted here, or adopted from the caller's header, and every line
     this request writes in either process carries it. Only this endpoint is
@@ -214,23 +367,28 @@ async def chat_completions(
 
         def choose(workers):
             available = [worker for worker in workers if worker.worker_id not in tried]
-            chosen, reason = select(available, req.model, settings.heartbeat_timeout_s)
-            # The reason is kept from the first pass only, because that is the
-            # only pass whose emptiness is a 503. After an attempt there is simply
-            # nothing left to retry on, and the forwarding failure is what the
-            # client hears about.
-            #
             # The counts come from the full cluster rather than `available`: they
             # are there to explain the state of the cluster, not of this retry.
-            trace.record_selection(chosen, workers, None if tried else reason)
-            return chosen
+            trace.record_selection(workers)
+            return select(available, req.model, settings.heartbeat_timeout_s)
 
         unreachable: Exception | None = None
 
         for _ in range(MAX_ATTEMPTS):
-            chosen = registry.reserve(choose)
-            if chosen is None:
+            # A retry goes back in at the front: it already waited its turn.
+            try:
+                admission = await _unless_client_leaves(
+                    request, queue.acquire(req.model, choose, front=bool(tried))
+                )
+            except ClientGone:
+                log.info("client left while its request was queued")
+                raise HTTPException(
+                    status_code=CLIENT_CLOSED_REQUEST, detail="client closed the request"
+                ) from None
+            trace.record_admission(admission, retry=bool(tried))
+            if admission.worker is None:
                 break
+            chosen = admission.worker
             tried.add(chosen.worker_id)
 
             try:
@@ -281,7 +439,15 @@ async def chat_completions(
         # Nothing was ever dispatched, so this is the cluster's own answer.
         # The same reason the log line carries, so a client chasing a 503 is
         # told what the operator can already see rather than a generic one.
-        raise HTTPException(status_code=503, detail=_refusal_detail(trace.reason, req.model))
+        raise HTTPException(
+            status_code=503,
+            detail=_refusal_detail(trace.reason, req.model, trace.queue_s),
+            headers=(
+                {"Retry-After": str(QUEUE_FULL_RETRY_AFTER_S)}
+                if trace.reason == QUEUE_FULL
+                else None
+            ),
+        )
 
 
 def main() -> None:

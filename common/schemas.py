@@ -11,7 +11,7 @@ from enum import Enum
 from time import time
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class WorkerStatus(str, Enum):
@@ -69,6 +69,14 @@ class WorkerRecord(BaseModel):
     status: WorkerStatus = WorkerStatus.HEALTHY
     last_heartbeat: float = Field(default_factory=time)
 
+    # Being emptied on purpose: given no new requests, while the ones it holds
+    # finish. A flag beside status rather than a third status, because the two
+    # answer different questions and have different owners. Status is whether
+    # the worker is alive, which heartbeats and the reaper decide. Draining is
+    # whether anyone still wants it, which an operator or the autoscaler
+    # decides - and a heartbeat saying HEALTHY must not quietly undo that.
+    draining: bool = False
+
     # Requests the master has dispatched here and not yet seen finish. This
     # is the number scheduling reads: it is exact and immediate, where anything
     # a worker reports is already most of a heartbeat interval out of date.
@@ -100,6 +108,49 @@ class WorkerRecord(BaseModel):
         return (time() if now is None else now) - self.last_heartbeat
 
 
+class QueueView(BaseModel):
+    """Requests waiting for one model's workers to free up."""
+
+    model: str
+    depth: int
+    oldest_wait_s: float
+
+
+class ManagedWorkerView(BaseModel):
+    """A worker the master launched itself, and where it is in its life."""
+
+    worker_id: str
+    model: str
+    state: Literal["STARTING", "RUNNING", "DRAINING"]
+    since: float
+
+
+class ScalingBounds(BaseModel):
+    """The range the autoscaler keeps a model's launched workers within."""
+
+    min: int = Field(default=0, ge=0)
+    max: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> "ScalingBounds":
+        if self.min > self.max:
+            raise ValueError(f"min ({self.min}) is above max ({self.max})")
+        return self
+
+
+class FleetView(BaseModel):
+    """How many workers the master is keeping up for each model, and which."""
+
+    targets: dict[str, int] = {}
+    workers: list[ManagedWorkerView] = []
+    # Models whose target the autoscaler sets, rather than a person.
+    autoscaled: dict[str, ScalingBounds] = {}
+
+
+class ScaleRequest(BaseModel):
+    workers: int = Field(ge=0, description="how many launched workers to keep for the model")
+
+
 class ClusterView(BaseModel):
     """Response for GET /cluster/workers - the operator/debug view."""
 
@@ -112,6 +163,9 @@ class ClusterView(BaseModel):
         ),
     )
     workers: list[WorkerRecord]
+    # Only models with someone waiting. An empty list is a cluster keeping up.
+    queues: list[QueueView] = []
+    fleet: FleetView = Field(default_factory=FleetView)
 
 
 # --- Client -> Master: inference (design 5) ----------------------------------

@@ -6,6 +6,8 @@ from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from common.schemas import ScalingBounds
+
 
 class MasterSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MASTER_", env_file=".env", extra="ignore")
@@ -29,6 +31,38 @@ class MasterSettings(BaseSettings):
     # timeouts above: generation legitimately takes far longer than a heartbeat,
     # so this is generous where those are tight.
     forward_timeout_s: float = 60.0
+
+    # How many requests may wait for a model whose workers are all busy, and
+    # for how long. Past the depth a request is turned away at once; past the
+    # timeout a waiting one gives up. Both are 503s, as a full cluster was
+    # before there was anywhere to wait.
+    queue_max_depth: int = 32
+    queue_timeout_s: float = 30.0
+
+    # Workers the master starts itself, as child processes on this machine.
+    # They take ports from the range below and run the given backend; with
+    # "ollama", the models they are asked for must already be pulled. A worker
+    # that has not registered within the startup timeout is taken to have
+    # failed and is stopped.
+    launch_backend: Literal["mock", "ollama"] = "mock"
+    launch_port_first: int = 8200
+    launch_port_last: int = 8299
+    launch_startup_timeout_s: float = 30.0
+    launch_max_per_model: int = 8
+    fleet_interval_s: float = 1.0
+
+    # Models whose launched workers the autoscaler manages, as JSON:
+    #   MASTER_AUTOSCALE='{"mock-model": {"min": 1, "max": 5}}'
+    # It sizes each one so that, counting requests both in flight and queued,
+    # workers are busy about target_utilization of the time. It adds workers
+    # once demand has been above that for scale_up_after_s, and removes them
+    # once it has been below for scale_down_after_s. Down is deliberately much
+    # slower: a worker removed too early has to be started again from cold.
+    autoscale: dict[str, ScalingBounds] = {}
+    autoscale_target_utilization: float = 0.7
+    autoscale_up_after_s: float = 3.0
+    autoscale_down_after_s: float = 30.0
+    autoscale_interval_s: float = 1.0
 
 
 class WorkerSettings(BaseSettings):

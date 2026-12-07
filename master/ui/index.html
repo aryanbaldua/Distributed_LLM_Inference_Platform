@@ -85,11 +85,16 @@
   tr:last-child td { border-bottom: none; }
   .pill { font-size: 11px; font-weight: 600; padding: 2px 7px; border-radius: 10px; color: #fff; }
   .pill.HEALTHY { background: var(--ok); } .pill.UNHEALTHY { background: var(--bad); }
+  .pill.DRAINING { background: var(--warn); }
   .load { display: inline-flex; align-items: center; gap: 6px; }
   .bar { width: 60px; height: 6px; border-radius: 3px; background: var(--code); overflow: hidden; }
   .bar > i { display: block; height: 100%; background: var(--accent); }
   .bar.full > i { background: var(--warn); }
   .empty { padding: 14px 12px; color: var(--muted); }
+  #queue-line { padding: 7px 12px; border-top: 1px solid var(--border); font-size: 13px; color: var(--muted); }
+  #queue-line.busy { color: var(--warn); font-weight: 500; }
+  #fleet-line { padding: 0 12px 7px; font-size: 13px; color: var(--muted); }
+  #fleet-line:empty { display: none; }
 
   /* logs */
   #log-lines { flex: 1; overflow-y: auto; font: 12px/1.5 ui-monospace, Menlo, monospace; padding: 6px 0; }
@@ -139,6 +144,8 @@
   <section id="workers">
     <h2>Workers <span class="muted" id="worker-count"></span></h2>
     <div class="table-wrap" id="worker-table"></div>
+    <div id="queue-line"></div>
+    <div id="fleet-line"></div>
   </section>
 
   <section id="logs">
@@ -305,7 +312,33 @@ function updateModels(workers) {
   if (models.includes(chosen)) select.value = chosen;
 }
 
+// Requests waiting because every worker for their model is busy. Shown even
+// when empty, so a line that suddenly appears is noticed.
+function renderQueues(queues) {
+  const line = $("queue-line");
+  line.className = queues.length ? "busy" : "";
+  line.textContent = queues.length
+    ? "Queued: " + queues.map((q) => `${q.model} ${q.depth} waiting, oldest ${q.oldest_wait_s.toFixed(1)}s`).join(" · ")
+    : "Queue empty";
+}
+
+// Workers the master launched itself, against how many it is keeping up.
+// Ones still starting are only here: they have not registered, so they are
+// not in the table yet.
+function renderFleet(fleet) {
+  const parts = Object.entries(fleet.targets).map(([model, target]) => {
+    const mine = fleet.workers.filter((w) => w.model === model);
+    const count = (state) => mine.filter((w) => w.state === state).length;
+    const extra = [["STARTING", "starting"], ["DRAINING", "draining"]]
+      .filter(([state]) => count(state)).map(([state, word]) => `${count(state)} ${word}`);
+    return `${model} ${count("RUNNING")}/${target} running` + (extra.length ? ` (${extra.join(", ")})` : "");
+  });
+  $("fleet-line").textContent = parts.length ? "Launched by master: " + parts.join(" · ") : "";
+}
+
 function renderWorkers(view) {
+  renderQueues(view.queues ?? []);
+  renderFleet(view.fleet ?? { targets: {}, workers: [] });
   const workers = view.workers;
   const healthy = workers.filter((w) => w.status === "HEALTHY").length;
   $("worker-count").textContent = workers.length ? `${healthy}/${workers.length} healthy` : "";
@@ -323,6 +356,7 @@ function renderWorkers(view) {
     row.appendChild(el("td", null, w.model));
     const status = el("td");
     status.appendChild(el("span", "pill " + w.status, w.status));
+    if (w.draining) status.append(" ", el("span", "pill DRAINING", "DRAINING"));
     row.appendChild(status);
 
     const load = el("td");

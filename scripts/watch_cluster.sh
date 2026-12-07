@@ -22,9 +22,18 @@ if not workers:
     print("  (no workers registered)")
 for w in workers:
     print("  %-12s %-9s gen %-3d %-20s age %5.1fs  active %d" % (
-        w["worker_id"], w["status"], w["generation"], w["address"],
+        w["worker_id"], "DRAINING" if w.get("draining") else w["status"],
+        w["generation"], w["address"],
         body["as_of"] - w["last_heartbeat"], w["active_requests"],
     ))
+fleet = body.get("fleet", {"targets": {}, "workers": []})
+for model, target in fleet["targets"].items():
+    mine = [w["state"] for w in fleet["workers"] if w["model"] == model]
+    print("  launched for %s: target %d, %d running, %d starting, %d draining" % (
+        model, target, mine.count("RUNNING"), mine.count("STARTING"), mine.count("DRAINING"),
+    ))
+for q in body.get("queues", []):
+    print("  queued for %s: %d waiting, oldest %.1fs" % (q["model"], q["depth"], q["oldest_wait_s"]))
 '
 }
 
