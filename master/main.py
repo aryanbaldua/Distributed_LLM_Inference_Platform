@@ -20,13 +20,17 @@ from common.schemas import (
     ChatCompletionRequest,
     ChatCompletionResponse,
     ClusterView,
+    FleetView,
     HeartbeatRequest,
     HeartbeatResponse,
     RegisterRequest,
     RegisterResponse,
+    ScaleRequest,
     WorkerRecord,
     WorkerStatus,
 )
+from master.fleet import Fleet, fleet_loop
+from master.launcher import LocalProcessLauncher
 from master.queue import QUEUE_FULL, QUEUE_TIMEOUT, RequestQueue
 from master.reaper import reaper_loop
 from master.registry import WorkerRegistry
@@ -44,8 +48,20 @@ async def lifespan(app: FastAPI):
     app.state.queue = RequestQueue(
         app.state.registry, settings.queue_max_depth, settings.queue_timeout_s
     )
+    app.state.fleet = Fleet(
+        app.state.registry,
+        LocalProcessLauncher(
+            master_url=f"http://127.0.0.1:{settings.port}",
+            ports=range(settings.launch_port_first, settings.launch_port_last + 1),
+            backend=settings.launch_backend,
+        ),
+        settings.launch_startup_timeout_s,
+    )
     app.state.http = httpx.AsyncClient()
     app.state.reaper = asyncio.create_task(reaper_loop(app.state.registry, settings))
+    app.state.fleet_loop = asyncio.create_task(
+        fleet_loop(app.state.fleet, settings.fleet_interval_s)
+    )
     log.info(
         "master up on %s:%d (heartbeat %.1fs, timeout %.1fs)",
         settings.host,
@@ -58,9 +74,11 @@ async def lifespan(app: FastAPI):
 
     # Awaited after cancelling, not just cancelled: without this the loop is
     # still pending when the event loop closes, and shutdown races it.
-    app.state.reaper.cancel()
-    with suppress(asyncio.CancelledError):
-        await app.state.reaper
+    for task in (app.state.reaper, app.state.fleet_loop):
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+    await app.state.fleet.shutdown()
     await app.state.http.aclose()
     log.info("master shutting down")
 
@@ -77,12 +95,17 @@ def get_queue(request: Request) -> RequestQueue:
     return request.app.state.queue
 
 
+def get_fleet(request: Request) -> Fleet:
+    return request.app.state.fleet
+
+
 def get_http(request: Request) -> httpx.AsyncClient:
     return request.app.state.http
 
 
 Registry = Annotated[WorkerRegistry, Depends(get_registry)]
 Queue = Annotated[RequestQueue, Depends(get_queue)]
+FleetDep = Annotated[Fleet, Depends(get_fleet)]
 Http = Annotated[httpx.AsyncClient, Depends(get_http)]
 
 
@@ -142,9 +165,29 @@ def _drained(registry: WorkerRegistry, worker_id: str, draining: bool) -> Worker
 
 
 @app.get("/cluster/workers")
-async def cluster_workers(registry: Registry, queue: Queue) -> ClusterView:
+async def cluster_workers(registry: Registry, queue: Queue, fleet: FleetDep) -> ClusterView:
     """Full registry dump. The operator view, and the evidence for every demo."""
-    return ClusterView(workers=registry.snapshot(), queues=queue.snapshot())
+    return ClusterView(
+        workers=registry.snapshot(), queues=queue.snapshot(), fleet=fleet.snapshot()
+    )
+
+
+@app.post("/models/{model:path}/scale")
+async def scale_model(model: str, req: ScaleRequest, fleet: FleetDep) -> FleetView:
+    """Keep this many master-launched workers running for a model.
+
+    Takes effect on the fleet's next tick rather than before this returns:
+    starting a worker takes seconds, and stopping one waits for it to drain,
+    so the answer is the target, not the result. Watch /cluster/workers for
+    that. Workers started by hand are on top of this number and never touched.
+    """
+    if req.workers > settings.launch_max_per_model:
+        raise HTTPException(
+            status_code=400,
+            detail=f"at most {settings.launch_max_per_model} launched workers per model",
+        )
+    fleet.set_target(model, req.workers)
+    return fleet.snapshot()
 
 
 # How long the command center waits for one worker's logs. Short, because the
