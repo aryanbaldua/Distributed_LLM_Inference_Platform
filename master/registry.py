@@ -61,6 +61,21 @@ class WorkerRegistry:
         self._workers: dict[str, WorkerRecord] = {}
         self._lock = threading.Lock()
 
+        # Called with a model's name whenever something happened that may have
+        # changed what the cluster can serve for it: a slot freed, a worker
+        # joined, came back or died. The request queue hangs off this to hand
+        # out slots the moment they appear rather than polling for them.
+        #
+        # Always called outside the lock, because the listener reserves through
+        # this same registry and the lock is not reentrant.
+        self.on_change: Callable[[str], None] | None = None
+
+    def _notify(self, *models: str) -> None:
+        if self.on_change is None:
+            return
+        for model in dict.fromkeys(models):
+            self.on_change(model)
+
     def register(self, req: RegisterRequest, now: float | None = None) -> WorkerRecord:
         """Add a worker, or replace the record of one already registered.
 
@@ -97,6 +112,10 @@ class WorkerRegistry:
                 previous.address,
                 previous.active_requests,
             )
+
+        # The old model too: a worker that came back serving something else has
+        # left the requests waiting for its old model with one worker fewer.
+        self._notify(record.model, *([previous.model] if previous else []))
         return snapshot
 
     def heartbeat(self, req: HeartbeatRequest, now: float | None = None) -> bool:
@@ -147,6 +166,12 @@ class WorkerRegistry:
         # Logged outside the lock; nothing below here touches registry state.
         if transition is not None:
             _log_transition(transition)
+
+        # Every healthy heartbeat, not only a recovery: a worker whose heartbeat
+        # had gone stale was ineligible without ever being marked UNHEALTHY, and
+        # a fresh one makes it eligible again without any transition to see.
+        if req.status is WorkerStatus.HEALTHY or transition is not None:
+            self._notify(record.model)
         return True
 
     def reserve(
@@ -183,6 +208,9 @@ class WorkerRegistry:
                 log.warning("nothing in flight for %s to release", worker_id)
                 return
             record.active_requests -= 1
+            model = record.model
+
+        self._notify(model)
 
     def sweep(self, timeout_s: float, now: float | None = None) -> list[Transition]:
         """Mark every worker whose heartbeats have stopped.
@@ -211,9 +239,11 @@ class WorkerRegistry:
                     )
                 )
                 record.status = WorkerStatus.UNHEALTHY
+            models = {t.worker_id: self._workers[t.worker_id].model for t in transitions}
 
         for transition in transitions:
             _log_transition(transition)
+        self._notify(*(models[t.worker_id] for t in transitions))
         return transitions
 
     def evict(self, evict_after_s: float, now: float | None = None) -> list[str]:
